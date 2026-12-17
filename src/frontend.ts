@@ -22,6 +22,9 @@ interface Settings {
   updateEveryN: number
   maxContextMessages: number
   maxRowsPerTable: number
+  connectionId: string
+  mode: 'inline' | 'separate'
+  stripEditBlock: boolean
   tables: TableDef[]
 }
 
@@ -40,6 +43,9 @@ const DEFAULT_SETTINGS: Settings = {
   updateEveryN: 4,
   maxContextMessages: 12,
   maxRowsPerTable: 40,
+  connectionId: '',
+  mode: 'inline',
+  stripEditBlock: true,
   tables: [
     { name: 'Characters', columns: ['Name', 'Current state', 'Location', 'Relationships / notes'] },
     { name: 'Events', columns: ['When', 'What happened', 'Consequence'] },
@@ -48,12 +54,14 @@ const DEFAULT_SETTINGS: Settings = {
 }
 
 const GATED_PERMISSIONS = ['interceptor', 'generation', 'chats', 'chat_mutation']
+
 const FAIL_REASONS: Record<string, string> = {
   busy: 'An update is already running.',
   disabled: 'Memory Tables is turned off in settings.',
   not_due: 'Not due yet.',
   empty_chat: 'This chat has no messages yet.',
-  bad_output: 'The model did not return valid JSON. Old tables kept.',
+  bad_output: 'The model reply had no usable table edits. Old tables kept.',
+  paused: 'Auto-update paused after repeated failures. Press Update now to retry.',
   error: 'Update failed. Check the extension log.',
 }
 
@@ -81,7 +89,7 @@ const CSS = `
   border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
 }
 .mt-field label { display: block; font-size: 11px; opacity: .65; margin-bottom: 2px; }
-.mt-field textarea, .mt-set textarea, .mt-set input[type=number] {
+.mt-field textarea, .mt-set textarea, .mt-set input[type=number], .mt-set select {
   width: 100%; box-sizing: border-box; font: inherit; color: inherit; padding: 6px 8px; border-radius: 6px;
   background: color-mix(in srgb, currentColor 5%, transparent);
   border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
@@ -129,6 +137,7 @@ export function setup(ctx: SpindleFrontendContext) {
   let currentChatId: string | null = null
   let settings: Settings = { ...DEFAULT_SETTINGS }
   let memory: MemoryState = { tables: {}, lastCount: 0, updatedAt: 0 }
+  let connections: { id: string; name: string; model: string; is_default: boolean }[] = []
   let dirty = false
   let saveTimer: ReturnType<typeof setTimeout> | null = null
   let updateTimer: ReturnType<typeof setTimeout> | null = null
@@ -340,11 +349,58 @@ export function setup(ctx: SpindleFrontendContext) {
       settingsPanel.appendChild(wrap)
     }
 
+    const modeWrap = document.createElement('div')
+    modeWrap.className = 'mt-set'
+    const modeLabel = document.createElement('span')
+    modeLabel.textContent = 'Fill tables'
+    const modeSelect = document.createElement('select')
+    const modeOptions: [string, string][] = [
+      ['inline', 'While chatting (main model writes the edits in its reply)'],
+      ['separate', 'Separate model call (every N messages)'],
+    ]
+    for (const [value, text] of modeOptions) {
+      const o = document.createElement('option')
+      o.value = value
+      o.textContent = text
+      modeSelect.appendChild(o)
+    }
+    modeSelect.value = settings.mode
+    modeSelect.addEventListener('change', () => commit({ mode: modeSelect.value as Settings['mode'] }))
+    const modeHint = document.createElement('div')
+    modeHint.className = 'mt-hint'
+    modeHint.textContent = 'While chatting = like SillyTavern: no extra model call, but the main model must follow the table instructions. Update now always uses a separate call.'
+    modeWrap.append(modeLabel, modeSelect, modeHint)
+    settingsPanel.appendChild(modeWrap)
+
     checkbox('Enabled (inject tables into the prompt)', settings.enabled, (v) => commit({ enabled: v }))
-    checkbox('Auto-update after generations', settings.autoUpdate, (v) => commit({ autoUpdate: v }))
-    number('Update every N messages', 'One model call per update. Higher = cheaper.', settings.updateEveryN, 1, 50, (v) => commit({ updateEveryN: v }))
+    checkbox('Remove the <tableEdit> block from chat messages (while-chatting mode)', settings.stripEditBlock, (v) => commit({ stripEditBlock: v }))
+    checkbox('Auto-update after generations (separate mode)', settings.autoUpdate, (v) => commit({ autoUpdate: v }))
+    number('Update every N messages (separate mode)', 'One model call per update. Higher = cheaper.', settings.updateEveryN, 1, 50, (v) => commit({ updateEveryN: v }))
     number('Messages the update call can see', 'Recent messages sent to the model when updating.', settings.maxContextMessages, 2, 60, (v) => commit({ maxContextMessages: v }))
     number('Max rows per table', 'Keeps the injected memory from growing forever.', settings.maxRowsPerTable, 5, 200, (v) => commit({ maxRowsPerTable: v }))
+
+    const connWrap = document.createElement('div')
+    connWrap.className = 'mt-set'
+    const connLabel = document.createElement('span')
+    connLabel.textContent = 'Model connection for separate updates / Update now'
+    const connSelect = document.createElement('select')
+    const optDefault = document.createElement('option')
+    optDefault.value = ''
+    optDefault.textContent = 'Default connection'
+    connSelect.appendChild(optDefault)
+    for (const c of connections) {
+      const o = document.createElement('option')
+      o.value = c.id
+      o.textContent = `${c.name} (${c.model})`
+      connSelect.appendChild(o)
+    }
+    connSelect.value = settings.connectionId
+    connSelect.addEventListener('change', () => commit({ connectionId: connSelect.value }))
+    const connHint = document.createElement('div')
+    connHint.className = 'mt-hint'
+    connHint.textContent = 'Pick a cheap, fast model here. It only does the table updates, not your roleplay.'
+    connWrap.append(connLabel, connSelect, connHint)
+    settingsPanel.appendChild(connWrap)
 
     const defsWrap = document.createElement('div')
     defsWrap.className = 'mt-set'
@@ -412,6 +468,7 @@ export function setup(ctx: SpindleFrontendContext) {
 
       if (payload.type === 'settings_loaded') {
         settings = { ...DEFAULT_SETTINGS, ...payload.settings }
+        connections = Array.isArray(payload.connections) ? payload.connections : []
         buildSettings()
         render()
         return
