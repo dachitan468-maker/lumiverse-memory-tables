@@ -1,0 +1,9 @@
+{
+  "version": "0.1.0",
+  "name": "Memory Tables",
+  "identifier": "memory_tables",
+  "author": "your-name",
+  "description": "Structured per-chat memory tables, updated by one cheap model call every N messages and injected into the prompt.",
+  "permissions": ["chats", "generation", "interceptor"],
+  "minimum_lumiverse_version": "1.3.0"
+}
