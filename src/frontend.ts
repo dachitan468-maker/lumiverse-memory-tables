@@ -47,8 +47,7 @@ const DEFAULT_SETTINGS: Settings = {
   ],
 }
 
-const GATED_PERMISSIONS = ['interceptor', 'generation', 'chats']
-
+const GATED_PERMISSIONS = ['interceptor', 'generation', 'chats', 'chat_mutation']
 const FAIL_REASONS: Record<string, string> = {
   busy: 'An update is already running.',
   disabled: 'Memory Tables is turned off in settings.',
