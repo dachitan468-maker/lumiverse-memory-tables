@@ -121,6 +121,7 @@ const INLINE_DEPTH = 2       // inline mode: instructions go before the last N p
 // ---------------------------------------------------------------------------
 const updating = new Set<string>()        // chatIds with an update in flight
 const failStreak = new Map<string, number>() // chatId -> consecutive failed updates
+const noBlockStreak = new Map<string, number>() // chatId -> replies in a row without a <tableEdit> block (inline mode)
 
 function sendToUser(userId: string, payload: unknown, frontendSessionId?: string): void {
   // Same call Prompt Viewer uses (published types only declare the 2-arg form).
@@ -745,7 +746,7 @@ async function applyInlineEdit(
   generationType: string | undefined,
   settings: Settings,
   userId: string,
-): Promise<void> {
+): Promise<boolean> {
   const { ops, found } = parseOps(content)
   const mem = await loadMemory(chatId, userId)
 
@@ -761,7 +762,7 @@ async function applyInlineEdit(
       await saveMemory(chatId, mem, userId)
       sendToUser(userId, { type: 'memory_updated', chatId, memory: toClient(mem) })
     }
-    return // the model wrote no block: nothing to do
+    return false // the model wrote no block
   }
 
   const res = applyOps(base, ops, settings)
@@ -787,6 +788,7 @@ async function applyInlineEdit(
       }
     }
   }
+  return true
 }
 
 interface GenerationEnded {
@@ -807,7 +809,26 @@ async function handleGenerationEnded(p: GenerationEnded, userId: string): Promis
     return
   }
   if (p.error || !p.messageId || !p.content || p.generationType === 'impersonate') return
-  await applyInlineEdit(p.chatId, p.messageId, p.content, p.generationType, settings, userId)
+
+  const sawBlock = await applyInlineEdit(p.chatId, p.messageId, p.content, p.generationType, settings, userId)
+  if (sawBlock) {
+    noBlockStreak.delete(p.chatId)
+    return
+  }
+
+  // The main model did not write a table block. That is normal when nothing
+  // changed, but if it keeps happening it may be ignoring the instructions, so
+  // after N replies in a row do ONE separate update (cheap model) as a safety net.
+  const streak = (noBlockStreak.get(p.chatId) ?? 0) + 1
+  const canFallback = settings.autoUpdate && (failStreak.get(p.chatId) ?? 0) < MAX_FAIL_STREAK
+  if (canFallback && streak >= settings.updateEveryN) {
+    noBlockStreak.delete(p.chatId)
+    spindle.log.info(`Memory Tables: no table block in ${streak} replies in a row; running one separate update.`)
+    await runUpdate(p.chatId, userId, true)
+  } else {
+    noBlockStreak.set(p.chatId, streak)
+    spindle.log.info(`Memory Tables: reply had no <tableEdit> block (${streak} in a row).`)
+  }
 }
 
 function tryRegisterEvents(): void {
