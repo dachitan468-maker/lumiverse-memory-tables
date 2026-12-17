@@ -10,8 +10,9 @@
 //   * Frontend messages (get/save/update/clear) are unchanged from v0.1, so the
 //     existing frontend.ts keeps working as-is.
 //
-// Every API call below was copied from the Prompt Viewer source EXCEPT the ones
-// marked "UNVERIFIED". Those are the first places to look if something fails.
+// Most API calls below were copied from the Prompt Viewer source; the model
+// call was checked against the published lumiverse-spindle-types. Anything
+// still marked "UNVERIFIED" is the first place to look if something fails.
 // =============================================================================
 
 declare const spindle: import('lumiverse-spindle-types').SpindleAPI
@@ -212,18 +213,29 @@ function renderForUpdate(tables: Tables, defs: TableDef[], maxRows: number): str
 }
 
 // ---------------------------------------------------------------------------
-// Model call (the single UNVERIFIED integration point)
+// Model call
 // ---------------------------------------------------------------------------
-// UNVERIFIED: Hone's wiki says generation goes through `spindle.generate.raw`
-// with an array of { role, content }. The exact request shape (connection
-// selection, parameters, return value) is a guess — fix it ONLY here.
+// Verified against lumiverse-spindle-types: generate.raw takes ONE argument.
+// `type` is required, and for operator-scoped extensions `userId` must be
+// INSIDE that argument (passing it as a 2nd argument gives
+// "userId is required for operator-scoped extensions").
+// The return type is `unknown`, so the reply text is extracted defensively.
 async function callModel(messages: { role: string; content: string }[], userId: string): Promise<string> {
-  const res: any = await (spindle as any).generate.raw(
-    { messages, parameters: { temperature: 0.2, max_tokens: 2500 } },
+  const res: any = await spindle.generate.raw({
+    type: 'raw',
+    messages: messages as any,
+    parameters: { temperature: 0.2, max_tokens: 2500 },
+    reasoning: { source: 'off' }, // cheap call: no extended thinking
     userId,
-  )
+  })
   if (typeof res === 'string') return res
-  return contentText(res?.content) || res?.text || res?.message?.content || ''
+  return (
+    contentText(res?.content) ||
+    res?.text ||
+    contentText(res?.message?.content) ||
+    contentText(res?.choices?.[0]?.message?.content) ||
+    ''
+  )
 }
 
 // ---------------------------------------------------------------------------
