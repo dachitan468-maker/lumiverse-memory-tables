@@ -42,6 +42,7 @@ interface Settings {
   maxContextMessages: number  // how many recent messages the update call sees
   maxRowsPerTable: number
   connectionId: string        // separate mode: '' = use the default connection profile
+  modelOverride: string       // separate mode: '' = use the connection's own model
   mode: 'inline' | 'separate' // see header comment
   stripEditBlock: boolean     // inline mode: remove <tableEdit> from the saved message
   tables: TableDef[]
@@ -54,6 +55,7 @@ const DEFAULT_SETTINGS: Settings = {
   maxContextMessages: 12,
   maxRowsPerTable: 40,
   connectionId: '',
+  modelOverride: '',
   mode: 'inline',
   stripEditBlock: true,
   // Same six tables as the ST plugin's default template (translated).
@@ -241,19 +243,22 @@ function renderForUpdate(tables: Tables, defs: TableDef[], maxRows: number): str
 // ---------------------------------------------------------------------------
 // Model call
 // ---------------------------------------------------------------------------
-// Verified against lumiverse-spindle-types:
+// Verified against lumiverse-spindle-types and the errors seen on a real server:
 //  * generate.raw takes ONE argument; `type` is required.
 //  * For operator-scoped extensions `userId` must be INSIDE that argument.
-//  * Without `connection_id` the host cannot resolve a provider
-//    ("Unknown provider"), so we pick one: the one chosen in Settings, else the
-//    user's default connection profile, else the first one.
+//  * `connection_id` alone is not enough: the host answered "Unknown provider"
+//    without it, and the provider rejected the call with "model name is empty"
+//    when only the id was sent. The doc examples pass `provider` and `model`
+//    explicitly, so we copy both from the chosen connection profile.
 // The return type is `unknown`, so the reply text is extracted defensively.
-async function pickConnection(settings: Settings, userId: string): Promise<string> {
+async function pickConnection(settings: Settings, userId: string) {
   const list = await spindle.connections.list(userId)
-  if (settings.connectionId && list.some((c) => c.id === settings.connectionId)) return settings.connectionId
-  const chosen = list.find((c) => c.is_default) ?? list[0]
+  const chosen =
+    list.find((c) => settings.connectionId !== '' && c.id === settings.connectionId) ??
+    list.find((c) => c.is_default) ??
+    list[0]
   if (!chosen) throw new Error('No connection profile found. Add one in Lumiverse first.')
-  return chosen.id
+  return chosen
 }
 
 async function callModel(
@@ -261,23 +266,43 @@ async function callModel(
   settings: Settings,
   userId: string,
 ): Promise<string> {
-  const connection_id = await pickConnection(settings, userId)
-  const res: any = await spindle.generate.raw({
+  const conn = await pickConnection(settings, userId)
+  const model = settings.modelOverride.trim() || conn.model
+  if (!model) {
+    throw new Error(
+      `Connection "${conn.name}" has no model set. Set one in the connection profile, or type a model name in Memory Tables settings.`,
+    )
+  }
+
+  // `provider` / `model` are accepted by the host (see the doc examples) but are
+  // not in the published request type, hence the cast.
+  const input: any = {
     type: 'raw',
-    messages: messages as any,
+    messages,
     parameters: { temperature: 0.2, max_tokens: 2500 },
     reasoning: { source: 'off' }, // cheap call: no extended thinking
-    connection_id,
+    connection_id: conn.id,
+    provider: conn.provider,
+    model,
     userId,
-  })
-  if (typeof res === 'string') return res
-  return (
-    contentText(res?.content) ||
-    res?.text ||
-    contentText(res?.message?.content) ||
-    contentText(res?.choices?.[0]?.message?.content) ||
-    ''
-  )
+  }
+  const res: any = await spindle.generate.raw(input)
+
+  let text = ''
+  if (typeof res === 'string') text = res
+  else {
+    text =
+      contentText(res?.content) ||
+      res?.text ||
+      contentText(res?.message?.content) ||
+      contentText(res?.choices?.[0]?.message?.content) ||
+      ''
+  }
+  if (!text) {
+    const shape = res && typeof res === 'object' ? `keys: ${Object.keys(res).join(', ')}` : `type: ${typeof res}`
+    spindle.log.warn(`Memory Tables: the model call returned no text (${shape}).`)
+  }
+  return text
 }
 
 // ---------------------------------------------------------------------------
@@ -642,7 +667,8 @@ async function runUpdate(chatId: string, userId: string, force: boolean): Promis
     }
 
     if (!next) {
-      spindle.log.warn('Memory Tables: model output had no usable edits; keeping old tables.')
+      const snippet = raw.replace(/\s+/g, ' ').slice(0, 200)
+      spindle.log.warn(`Memory Tables: model output had no usable edits; keeping old tables. Reply started with: "${snippet}"`)
       failStreak.set(chatId, (failStreak.get(chatId) ?? 0) + 1)
       return { ok: false, reason: 'bad_output' }
     }
