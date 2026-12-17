@@ -23,6 +23,7 @@ interface Settings {
   maxContextMessages: number
   maxRowsPerTable: number
   connectionId: string
+  modelOverride: string
   mode: 'inline' | 'separate'
   stripEditBlock: boolean
   tables: TableDef[]
@@ -44,6 +45,7 @@ const DEFAULT_SETTINGS: Settings = {
   maxContextMessages: 12,
   maxRowsPerTable: 40,
   connectionId: '',
+  modelOverride: '',
   mode: 'inline',
   stripEditBlock: true,
   tables: [
@@ -89,7 +91,7 @@ const CSS = `
   border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
 }
 .mt-field label { display: block; font-size: 11px; opacity: .65; margin-bottom: 2px; }
-.mt-field textarea, .mt-set textarea, .mt-set input[type=number], .mt-set select {
+.mt-field textarea, .mt-set textarea, .mt-set input[type=number], .mt-set input[type=text], .mt-set select {
   width: 100%; box-sizing: border-box; font: inherit; color: inherit; padding: 6px 8px; border-radius: 6px;
   background: color-mix(in srgb, currentColor 5%, transparent);
   border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
@@ -401,6 +403,21 @@ export function setup(ctx: SpindleFrontendContext) {
     connHint.textContent = 'Pick a cheap, fast model here. It only does the table updates, not your roleplay.'
     connWrap.append(connLabel, connSelect, connHint)
     settingsPanel.appendChild(connWrap)
+
+    const modelWrap = document.createElement('div')
+    modelWrap.className = 'mt-set'
+    const modelLabel = document.createElement('span')
+    modelLabel.textContent = 'Model name override (optional)'
+    const modelInput = document.createElement('input')
+    modelInput.type = 'text'
+    modelInput.placeholder = 'e.g. a cheaper model of the same provider'
+    modelInput.value = settings.modelOverride
+    modelInput.addEventListener('change', () => commit({ modelOverride: modelInput.value.trim() }))
+    const modelHint = document.createElement('div')
+    modelHint.className = 'mt-hint'
+    modelHint.textContent = 'Leave empty to use the connection\'s own model. Only used for separate updates and Update now.'
+    modelWrap.append(modelLabel, modelInput, modelHint)
+    settingsPanel.appendChild(modelWrap)
 
     const defsWrap = document.createElement('div')
     defsWrap.className = 'mt-set'
