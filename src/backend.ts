@@ -2,10 +2,16 @@
 // memory-tables — Backend (Bun worker)
 //
 // Per-chat structured memory tables, similar in spirit to st-memory-enhancement.
-//   * After every N chat messages, ONE model call EDITS the tables using small
-//     row commands (insertRow / updateRow / deleteRow), like the ST plugin's
-//     <tableEdit> mode. If the model answers with a full JSON object instead,
-//     that is still accepted (the old "rebuild" style) as a fallback.
+//   * Two ways to fill the tables (Settings -> "Fill tables"):
+//       - inline (default, like ST's "fill while chatting"): the tables and
+//         the edit instructions are injected into the roleplay prompt, the MAIN
+//         model appends a <tableEdit> block to its reply, and after the
+//         generation ends we parse it, update the tables and (optionally) strip
+//         the block from the saved message. No extra model call.
+//       - separate: after every N chat messages ONE extra cheap model call
+//         edits the tables.
+//     Edits are small row commands (insertRow / updateRow / deleteRow). A full
+//     JSON reply is still accepted in separate mode (the old "rebuild" style).
 //   * An interceptor injects the tables into every prompt (incl. Dry Runs).
 //   * Frontend messages (get/save/update/clear) are unchanged from v0.1, so the
 //     existing frontend.ts keeps working as-is.
@@ -35,6 +41,9 @@ interface Settings {
   updateEveryN: number        // update after this many new messages
   maxContextMessages: number  // how many recent messages the update call sees
   maxRowsPerTable: number
+  connectionId: string        // separate mode: '' = use the default connection profile
+  mode: 'inline' | 'separate' // see header comment
+  stripEditBlock: boolean     // inline mode: remove <tableEdit> from the saved message
   tables: TableDef[]
 }
 
@@ -44,6 +53,9 @@ const DEFAULT_SETTINGS: Settings = {
   updateEveryN: 4,
   maxContextMessages: 12,
   maxRowsPerTable: 40,
+  connectionId: '',
+  mode: 'inline',
+  stripEditBlock: true,
   // Same six tables as the ST plugin's default template (translated).
   // Edit them any time in the Settings panel of the Memory tab.
   tables: [
@@ -86,11 +98,21 @@ interface MemoryState {
   tables: Tables
   lastCount: number   // chat message count at the last update
   updatedAt: number
+  // Inline mode: tables as they were BEFORE the edit made by this message, so a
+  // swipe / regenerate of the same message starts from the right state.
+  lastEdit?: { messageId: string; before: Tables }
+}
+
+// What the frontend gets (it does not need the undo snapshot).
+function toClient(mem: MemoryState): MemoryState {
+  const { lastEdit: _ignored, ...rest } = mem
+  return rest
 }
 
 const MAX_MSG_CHARS = 6000   // per message sent to the update call
 const MAX_CELL_CHARS = 500
 const MAX_FAIL_STREAK = 3    // auto-update pauses after this many failures in a row
+const INLINE_DEPTH = 2       // inline mode: instructions go before the last N prompt messages
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -106,6 +128,10 @@ function sendToUser(userId: string, payload: unknown, frontendSessionId?: string
 async function loadSettings(userId: string): Promise<Settings> {
   try {
     const saved = await spindle.userStorage.getJson<Partial<Settings>>('settings.json', { fallback: {}, userId })
+    // v0.1 shipped three English tables. If the user never customised them,
+    // drop them so the new default tables take over.
+    const names = (saved.tables ?? []).map((t) => t.name).join(',')
+    if (names === 'Characters,Events,Items') delete saved.tables
     return { ...DEFAULT_SETTINGS, ...saved }
   } catch {
     return { ...DEFAULT_SETTINGS }
@@ -215,17 +241,33 @@ function renderForUpdate(tables: Tables, defs: TableDef[], maxRows: number): str
 // ---------------------------------------------------------------------------
 // Model call
 // ---------------------------------------------------------------------------
-// Verified against lumiverse-spindle-types: generate.raw takes ONE argument.
-// `type` is required, and for operator-scoped extensions `userId` must be
-// INSIDE that argument (passing it as a 2nd argument gives
-// "userId is required for operator-scoped extensions").
+// Verified against lumiverse-spindle-types:
+//  * generate.raw takes ONE argument; `type` is required.
+//  * For operator-scoped extensions `userId` must be INSIDE that argument.
+//  * Without `connection_id` the host cannot resolve a provider
+//    ("Unknown provider"), so we pick one: the one chosen in Settings, else the
+//    user's default connection profile, else the first one.
 // The return type is `unknown`, so the reply text is extracted defensively.
-async function callModel(messages: { role: string; content: string }[], userId: string): Promise<string> {
+async function pickConnection(settings: Settings, userId: string): Promise<string> {
+  const list = await spindle.connections.list(userId)
+  if (settings.connectionId && list.some((c) => c.id === settings.connectionId)) return settings.connectionId
+  const chosen = list.find((c) => c.is_default) ?? list[0]
+  if (!chosen) throw new Error('No connection profile found. Add one in Lumiverse first.')
+  return chosen.id
+}
+
+async function callModel(
+  messages: { role: string; content: string }[],
+  settings: Settings,
+  userId: string,
+): Promise<string> {
+  const connection_id = await pickConnection(settings, userId)
   const res: any = await spindle.generate.raw({
     type: 'raw',
     messages: messages as any,
     parameters: { temperature: 0.2, max_tokens: 2500 },
     reasoning: { source: 'off' }, // cheap call: no extended thinking
+    connection_id,
     userId,
   })
   if (typeof res === 'string') return res
@@ -236,6 +278,52 @@ async function callModel(messages: { role: string; content: string }[], userId: 
     contentText(res?.choices?.[0]?.message?.content) ||
     ''
   )
+}
+
+// ---------------------------------------------------------------------------
+// Inline mode: instructions + tables injected into the roleplay prompt
+// ---------------------------------------------------------------------------
+function buildInlinePrompt(settings: Settings, tables: Tables): string {
+  return [
+    '# Story memory tables',
+    'These tables are the long-term memory of this roleplay. Treat them as accurate and stay consistent with them when you write.',
+    'Tables, columns and rows are numbered; the edit commands below use those numbers.',
+    '',
+    renderForUpdate(tables, settings.tables, settings.maxRowsPerTable),
+    '',
+    '# Keeping the tables up to date',
+    'Write your normal reply to the story first. Then check each table against its own notes and rules. ONLY if something needs to change, finish your reply with exactly ONE block of edit commands:',
+    '<tableEdit>',
+    '<!--',
+    'insertRow(0, {"0": "...", "1": "..."})',
+    'updateRow(1, 0, {"3": "..."})',
+    'deleteRow(2, 1)',
+    '-->',
+    '</tableEdit>',
+    '',
+    'Commands:',
+    '- insertRow(tableIndex, {"colIndex": "text", ...}) adds a row to the end of a table.',
+    '- updateRow(tableIndex, rowIndex, {"colIndex": "text", ...}) changes only the listed columns of one row.',
+    '- deleteRow(tableIndex, rowIndex) removes one row.',
+    '- The numbers are the ones shown above. rowIndex always refers to the tables exactly as shown above, even if the same block also deletes other rows.',
+    '',
+    'Rules:',
+    '- The block must be the very last thing in your reply. Never mention the tables or the commands inside the story text itself.',
+    '- If nothing needs to change, do not write the block at all.',
+    '- If the user asks you to change a table, that request has the highest priority.',
+    '- Only record what the story has actually established. Never invent facts; leave unknown cells empty. A table that is still empty should be filled from what the story has already established.',
+    '- When inserting, fill every column you know. Prefer updateRow over deleteRow + insertRow when the same thing just changed.',
+    '- Keep cells short. Separate several facts inside one cell with " / ". Write cell text in the same language as the story. No double quotes inside values and no line breaks.',
+    `- Never let a table exceed ${settings.maxRowsPerTable} rows: merge or delete the least important rows first.`,
+  ].join('\n')
+}
+
+// Remove <tableEdit> blocks (closed ones, and an unclosed one cut off at the end).
+function stripEditBlocks(text: string): string {
+  return text
+    .replace(/<tableEdit>[\s\S]*?<\/tableEdit>/gi, '')
+    .replace(/<tableEdit>[\s\S]*$/i, '')
+    .trimEnd()
 }
 
 // ---------------------------------------------------------------------------
@@ -536,7 +624,7 @@ async function runUpdate(chatId: string, userId: string, force: boolean): Promis
       .filter((m) => m.content !== '')
     if (recent.length === 0) return { ok: false, reason: 'empty_chat' }
 
-    const raw = await callModel(buildUpdateMessages(settings, mem.tables, recent), userId)
+    const raw = await callModel(buildUpdateMessages(settings, mem.tables, recent), settings, userId)
 
     let next: Tables | null = null
     const { ops, found } = parseOps(raw)
@@ -564,7 +652,7 @@ async function runUpdate(chatId: string, userId: string, force: boolean): Promis
     mem.updatedAt = Date.now()
     await saveMemory(chatId, mem, userId)
     failStreak.delete(chatId)
-    sendToUser(userId, { type: 'memory_updated', chatId, memory: mem })
+    sendToUser(userId, { type: 'memory_updated', chatId, memory: toClient(mem) })
     return { ok: true }
   } catch (err) {
     failStreak.set(chatId, (failStreak.get(chatId) ?? 0) + 1)
@@ -594,6 +682,15 @@ function tryRegisterInterceptor(): void {
       if (!settings.enabled) return messages
 
       const mem = await loadMemory(chatId, userId)
+
+      if (settings.mode === 'inline') {
+        // Instructions + numbered tables, a couple of messages before the end,
+        // so the main model sees them right before it writes (ST uses depth 2).
+        const out = messages.slice()
+        out.splice(Math.max(out.length - INLINE_DEPTH, 0), 0, { role: 'system', content: buildInlinePrompt(settings, mem.tables) })
+        return out
+      }
+
       const text = renderTables(mem.tables, settings.tables)
       if (!text) return messages
 
@@ -614,16 +711,89 @@ function tryRegisterInterceptor(): void {
   spindle.log.info('Memory Tables interceptor registered.')
 }
 
+// Inline mode: read the <tableEdit> block the main model just wrote.
+async function applyInlineEdit(
+  chatId: string,
+  messageId: string,
+  content: string,
+  generationType: string | undefined,
+  settings: Settings,
+  userId: string,
+): Promise<void> {
+  const { ops, found } = parseOps(content)
+  const mem = await loadMemory(chatId, userId)
+
+  // Swipe / regenerate of the message we already edited from: go back first.
+  const revert = (generationType === 'swipe' || generationType === 'regenerate') && mem.lastEdit?.messageId === messageId
+  const base = revert && mem.lastEdit ? mem.lastEdit.before : mem.tables
+
+  if (!found && ops.length === 0) {
+    if (revert && mem.lastEdit) {
+      mem.tables = mem.lastEdit.before
+      mem.lastEdit = undefined
+      mem.updatedAt = Date.now()
+      await saveMemory(chatId, mem, userId)
+      sendToUser(userId, { type: 'memory_updated', chatId, memory: toClient(mem) })
+    }
+    return // the model wrote no block: nothing to do
+  }
+
+  const res = applyOps(base, ops, settings)
+  if (ops.length > 0 && res.applied === 0) {
+    spindle.log.warn(`Memory Tables: none of the ${ops.length} edit commands in the reply matched a table or row.`)
+  } else {
+    if (res.skipped > 0) spindle.log.warn(`Memory Tables: ${res.skipped} edit command(s) were skipped (bad table/row number or empty).`)
+    mem.lastEdit = { messageId, before: base }
+    mem.tables = res.tables
+    mem.updatedAt = Date.now()
+    await saveMemory(chatId, mem, userId)
+    sendToUser(userId, { type: 'memory_updated', chatId, memory: toClient(mem) })
+  }
+
+  // Keep the chat clean: drop the block from the saved message.
+  if (settings.stripEditBlock && spindle.permissions.has('chat_mutation')) {
+    const stripped = stripEditBlocks(content)
+    if (stripped !== '' && stripped !== content) {
+      try {
+        await spindle.chat.updateMessage(chatId, messageId, { content: stripped })
+      } catch (err) {
+        spindle.log.warn(`Memory Tables: could not remove the edit block from the message: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+  }
+}
+
+interface GenerationEnded {
+  chatId?: string
+  messageId?: string
+  content?: string
+  error?: string
+  generationType?: string
+}
+
+async function handleGenerationEnded(p: GenerationEnded, userId: string): Promise<void> {
+  if (!p.chatId) return
+  const settings = await loadSettings(userId)
+  if (!settings.enabled) return
+
+  if (settings.mode === 'separate') {
+    await runUpdate(p.chatId, userId, false)
+    return
+  }
+  if (p.error || !p.messageId || !p.content || p.generationType === 'impersonate') return
+  await applyInlineEdit(p.chatId, p.messageId, p.content, p.generationType, settings, userId)
+}
+
 function tryRegisterEvents(): void {
   if (eventUnsubscribes.length) return
 
-  // Auto-update after a generation finishes. Needs the `generation` permission
-  // for the model call; the event itself is the same one Prompt Viewer uses.
+  // Needs the `generation` permission; the event is the same one Prompt Viewer uses.
   eventUnsubscribes.push(
     spindle.on('GENERATION_ENDED', (value: unknown, userId?: string) => {
-      const payload = value as { chatId?: string }
-      if (!userId || !payload?.chatId || !spindle.permissions.has('generation')) return
-      void runUpdate(payload.chatId, userId, false)
+      if (!userId || !spindle.permissions.has('generation')) return
+      handleGenerationEnded(value as GenerationEnded, userId).catch((err) =>
+        spindle.log.error(`Memory Tables: ${err instanceof Error ? err.message : String(err)}`),
+      )
     }),
   )
 }
@@ -659,15 +829,16 @@ spindle.onFrontendMessage(async (value: unknown, userId: string, frontendSession
     case 'get_memory': {
       const chatId = payload.chatId
       const memory = chatId ? await loadMemory(chatId, userId) : emptyMemory()
-      sendToUser(userId, { type: 'memory_loaded', chatId, memory }, frontendSessionId)
+      sendToUser(userId, { type: 'memory_loaded', chatId, memory: toClient(memory) }, frontendSessionId)
       break
     }
     case 'save_memory': {
       const mem = await loadMemory(payload.chatId, userId)
       mem.tables = payload.tables
+      mem.lastEdit = undefined // manual edits replace the undo snapshot
       mem.updatedAt = Date.now()
       await saveMemory(payload.chatId, mem, userId)
-      sendToUser(userId, { type: 'memory_updated', chatId: payload.chatId, memory: mem })
+      sendToUser(userId, { type: 'memory_updated', chatId: payload.chatId, memory: toClient(mem) })
       break
     }
     case 'update_now': {
@@ -679,11 +850,22 @@ spindle.onFrontendMessage(async (value: unknown, userId: string, frontendSession
       const mem = emptyMemory()
       await saveMemory(payload.chatId, mem, userId)
       failStreak.delete(payload.chatId)
-      sendToUser(userId, { type: 'memory_updated', chatId: payload.chatId, memory: mem })
+      sendToUser(userId, { type: 'memory_updated', chatId: payload.chatId, memory: toClient(mem) })
       break
     }
     case 'get_settings': {
-      sendToUser(userId, { type: 'settings_loaded', settings: await loadSettings(userId) }, frontendSessionId)
+      let connections: { id: string; name: string; model: string; is_default: boolean }[] = []
+      try {
+        connections = (await spindle.connections.list(userId)).map((c) => ({
+          id: c.id,
+          name: c.name,
+          model: c.model,
+          is_default: c.is_default,
+        }))
+      } catch {
+        // needs the `generation` permission; the UI just shows "Default" then
+      }
+      sendToUser(userId, { type: 'settings_loaded', settings: await loadSettings(userId), connections }, frontendSessionId)
       break
     }
     case 'save_settings': {
