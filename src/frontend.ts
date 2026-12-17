@@ -376,8 +376,8 @@ export function setup(ctx: SpindleFrontendContext) {
 
     checkbox('Enabled (inject tables into the prompt)', settings.enabled, (v) => commit({ enabled: v }))
     checkbox('Remove the <tableEdit> block from chat messages (while-chatting mode)', settings.stripEditBlock, (v) => commit({ stripEditBlock: v }))
-    checkbox('Auto-update after generations (separate mode)', settings.autoUpdate, (v) => commit({ autoUpdate: v }))
-    number('Update every N messages (separate mode)', 'One model call per update. Higher = cheaper.', settings.updateEveryN, 1, 50, (v) => commit({ updateEveryN: v }))
+    checkbox('Auto-update (separate calls and safety net)', settings.autoUpdate, (v) => commit({ autoUpdate: v }))
+    number('Update every N messages', 'Separate mode: one model call every N messages. While-chatting mode: if the main model skips the table block N replies in a row, one separate call fills the tables. Higher = cheaper.', settings.updateEveryN, 1, 50, (v) => commit({ updateEveryN: v }))
     number('Messages the update call can see', 'Recent messages sent to the model when updating.', settings.maxContextMessages, 2, 60, (v) => commit({ maxContextMessages: v }))
     number('Max rows per table', 'Keeps the injected memory from growing forever.', settings.maxRowsPerTable, 5, 200, (v) => commit({ maxRowsPerTable: v }))
 
